@@ -14,6 +14,7 @@ import android.text.InputType;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -24,16 +25,22 @@ import java.io.File;
 import java.util.ArrayList;
 
 /**
- * 会話モード (0.3.2)。
+ * 会話モード (0.4.0)。
  *
- * 0.3.0 からの変更:
- *  - ready 後に捨て会話 (id=w0) で沈黙 3 秒を計算させてキャッシュを暖機し、
- *    初回ターンの冷え込み (~64s) を load 時に吸収する。終わったら hang_up して本番会話を開始
- *  - 応答待ち中に「押して話す」で割り込み (バージイン): 現会話を打ち切って
- *    新しい会話で即録音開始。古い会話の出力 chunk は id で破棄 (文脈はリセットされる)
- *  - 応答待ち中の進捗表示「N/M フレーム・残り約 Xs」
- *  - 沈黙秒の既定値を 8→6 に変更 (短いほど待ちが短い。長い応答は切れやすくなる)
- *  - 再生開始後に届いた取り残し chunk を破棄 (次ターンへの混入防止)
+ * 0.4.0 での変更 (早期確定):
+ *  - 出力を監視し「十分な発話の後、一定以上の無音」が来たら応答の終わりと判断して
+ *    ターンを確定する (待ち時間の主因は沈黙窓の残り計算なので、そこを切る)
+ *  - 高速モード (既定): 残りの沈黙計算を cancel で打ち切り、新会話で即応答を再生。
+ *    cancel は会話を終えるため文脈は毎ターンリセットされる
+ *  - 「文脈を保持」チェックボックス: cancel せず早期再生のみ。残りの沈黙計算は
+ *    バックグラウンドで続き、会話 (文脈) は従来どおり維持される。
+ *    取り残し出力は tailUntilOut まで破棄して次ターンに混ぜない
+ *
+ * 0.3.2 からの経緯:
+ *  - ready 後に捨て会話 (id=w0) で沈黙 3 秒を計算させてキャッシュを暖機
+ *  - 応答待ち中に「押して話す」で割り込み (バージイン): cancel で新会話へ (文脈リセット)
+ *  - 進捗表示「N/M フレーム・残り約 Xs」
+ *  - 沈黙秒の既定値 6、再生開始後の取り残し chunk 破棄
  */
 public class ConversationActivity extends Activity implements WorkerClient.Listener {
 
@@ -45,6 +52,11 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
     static final long LOAD_TIMEOUT_MS = 300000;     // モデル読み込み待ち上限
     static final int WARM_SECONDS = 3;              // 暖機に流す沈黙秒
     static final long WARM_TIMEOUT_MS = 150000;     // 暖機の上限
+    // 0.4.0 早期確定 (応答終端検出)
+    static final long EARLY_CUT_SILENCE_MS = 1000;   // 発話の後、これ以上の無音が続いたら応答終端とみなす
+    static final long EARLY_CUT_MIN_SPEECH_MS = 600;  // 早期確定に必要な最小の発話長
+    static final int EARLY_CUT_RMS = 300;           // 発話判定の RMS 閾値 (int16)
+    static final long EARLY_CUT_MIN_REMAIN_MS = 1000; // 打ち切る意味がある最低残り計算長
 
     File workDir;
     String nativeLibDir, modelPath, myName, persona, voiceRefPath;
@@ -85,6 +97,13 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
     volatile long lastChunkAt = 0, turnDeadline = 0;
     long pressAt = 0, releaseAt = 0, silenceUsedSec = 6;
 
+    // 0.4.0 早期確定 (応答終端検出)
+    CheckBox keepCtxBox;
+    boolean keepContext = false;   // true = 文脈優先 (cancel しない早期再生のみ)
+    long turnSpeechOut = 0;        // 今ターンで最後に発話を検出した出力位置 (convOutSamples 基準)
+    long turnSpeechSamples = 0;    // 今ターンの発話サンプル累計
+    long tailUntilOut = 0;         // この位置までの出力は前ターンの沈黙計算の残り (再生に使わない)
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         modelPath = getIntent().getStringExtra("model");
@@ -96,7 +115,7 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         if (workDir == null) workDir = getFilesDir();
         buildUi();
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        appendLog("会話モード (0.3.2) 開始");
+        appendLog("会話モード (0.4.0) 開始");
         appendLog("モデル: " + modelPath);
         startWorker();
     }
@@ -152,6 +171,12 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         silenceEdit.setPadding(12, 8, 12, 8);
         row.addView(silenceEdit);
         root.addView(row);
+
+        keepCtxBox = new CheckBox(this);
+        keepCtxBox.setText("文脈を保持 (前の話を覚えます。応答開始が遅くなります)");
+        keepCtxBox.setTextColor(Color.LTGRAY);
+        keepCtxBox.setTextSize(12);
+        root.addView(keepCtxBox);
 
         btnReset = new Button(this); btnReset.setText("会話を最初から"); btnReset.setAllCaps(false);
         btnReset.setOnClickListener(new View.OnClickListener() {
@@ -308,6 +333,9 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
             expectedConvOut = 0;
             turnNo = 0;
             discardedOld = 0;
+            tailUntilOut = 0;
+            turnSpeechOut = 0;
+            turnSpeechSamples = 0;
             synchronized (turnPcm) { turnPcm.clear(); }
             synchronized (turnText) { turnText.setLength(0); }
             activeId = convId;
@@ -345,9 +373,14 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         }
         if (pcm != null && pcm.length > 0) {
             convOutSamples += pcm.length / 2;
-            if (st == St.READY) playDirect(pcm);              // グリーティング等はそのまま流す
+            boolean stale = convOutSamples <= tailUntilOut;   // 前ターンの沈黙計算の取り残し
+            if (st == St.READY) { if (!stale) playDirect(pcm); }  // グリーティング等はそのまま流す
             else if (st == St.PLAYING) { /* 再生開始後の取り残しは捨てる */ }
-            else synchronized (turnPcm) { turnPcm.add(pcm); }
+            else if (!stale) synchronized (turnPcm) { turnPcm.add(pcm); }
+            if (st == St.THINKING && pcmRms(pcm) >= EARLY_CUT_RMS) {
+                turnSpeechOut = convOutSamples;         // 発話があった位置を記録
+                turnSpeechSamples += pcm.length / 2;
+            }
         }
         if (text != null && !text.isEmpty()) synchronized (turnText) { turnText.append(text); }
         lastChunkAt = SystemClock.elapsedRealtime();
@@ -362,7 +395,33 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
             }
             setCounters("Haru が考えています… 応答 " + n + "/" + m + " フレーム" + rem);
             if (convOutSamples + 3200 >= expectedConvOut) finishTurn("想定フレーム数に到達");
+            else maybeEarlyFinish();
         }
+    }
+
+    /** 0.4.0: 出力が応答の終わり (十分な発話の後の無音) に達したら早期確定する */
+    void maybeEarlyFinish() {
+        long silenceOut = convOutSamples - turnSpeechOut;
+        long needSilence = modelRate * EARLY_CUT_SILENCE_MS / 1000;
+        long needSpeech = modelRate * EARLY_CUT_MIN_SPEECH_MS / 1000;
+        long remainOut = expectedConvOut - convOutSamples;
+        long needRemain = modelRate * EARLY_CUT_MIN_REMAIN_MS / 1000;
+        if (turnSpeechSamples >= needSpeech && silenceOut >= needSilence && remainOut > needRemain) {
+            String reason = "応答終端を検出 (発話 " + (turnSpeechSamples / (float) modelRate)
+                    + "s + その後の無音 " + (silenceOut / (float) modelRate) + "s)";
+            earlyFinishTurn(reason);
+        }
+    }
+
+    /** int16 LE モノラル PCM の RMS (振幅フルスケール 32768) */
+    static long pcmRms(byte[] pcm) {
+        long sum = 0;
+        int n = pcm.length / 2;
+        for (int i = 0; i + 1 < pcm.length; i += 2) {
+            int s = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
+            sum += (long) s * s;
+        }
+        return n > 0 ? (long) Math.sqrt((double) sum / n) : 0;
     }
 
     @Override public void onEnd(String id, int frames, int samples) {
@@ -429,6 +488,9 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         expectedConvOut = 0;
         turnNo = 0;
         discardedOld = 0;
+        tailUntilOut = 0;
+        turnSpeechOut = 0;
+        turnSpeechSamples = 0;
         synchronized (turnPcm) { turnPcm.clear(); }
         synchronized (turnText) { turnText.setLength(0); }
         activeId = convId;
@@ -463,6 +525,8 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         pressAt = SystemClock.elapsedRealtime();
         turnNo++;
         convOutStart = convOutSamples;
+        turnSpeechOut = convOutSamples;   // 0.4.0: 終端検出の初期位置 (まだ発話なし)
+        turnSpeechSamples = 0;
         setStatus("話しています… (離すと応答待ち)");
         recThread = new Thread(new Runnable() { @Override public void run() {
             byte[] buf = new byte[REC_CHUNK_BYTES];
@@ -517,7 +581,7 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         float askSec = (releaseAt - pressAt) / 1000f;
         float inSec = askSec + silenceUsedSec;
         appendLog("質問 " + askSec + "s + 沈黙 " + silenceUsedSec + "s を送信 (想定応答 " + inSec
-                + "s分、温まっていれば待ち " + (int) (inSec * 1.5) + "s 前後)");
+                + "s分、温まっていれば待ち " + (int) (inSec * 1.5) + "s 前後。0.4.0 は応答が終われば早期確定します)");
         appendTranscript("あなた: (" + askSec + "秒の音声)");
         setStatus("応答を計算中…");
         setCounters("Haru が考えています… 応答 0/" + (int) ((expectedConvOut - convOutStart + 3199) / 3200) + " フレーム");
@@ -543,11 +607,67 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         st = St.PLAYING;
         final long outSamples = convOutSamples - convOutStart;
         final long computeMs = SystemClock.elapsedRealtime() - releaseAt;
-        final float askSec = (releaseAt - pressAt) / 1000f;
         final float outSec = outSamples / (float) modelRate;
         String rtfx = computeMs > 0 && outSec > 0
                 ? String.format("実効 rtfx=%.2f (出力/計算)", outSec / (computeMs / 1000f)) : "";
         appendLog("応答確定 (" + reason + "): 計算待ち " + computeMs / 1000f + "s、出力 " + outSec + "s、" + rtfx);
+        playTurnBuffer(outSec);
+    }
+
+    /**
+     * 0.4.0 早期確定: 出力が応答の終わり (十分な発話の後の無音) に達した時点でターンを確定する。
+     * 高速モード (既定): 残りの沈黙計算を cancel で打ち切り、新会話を開始してから応答を再生する。
+     *   cancel は会話を終えるため文脈は毎ターンリセットされる (その代わり待ちが最短になる)
+     * 文脈保持モード: cancel せず早期再生のみ。残りの沈黙計算はバックグラウンドで続き、
+     *   会話 (文脈) は従来どおり維持される。取り残し出力は tailUntilOut まで破棄して次ターンに混ぜない
+     */
+    synchronized void earlyFinishTurn(String reason) {
+        if (st != St.THINKING) return;
+        keepContext = keepCtxBox != null && keepCtxBox.isChecked();
+        final long outSamples = convOutSamples - convOutStart;
+        final long computeMs = SystemClock.elapsedRealtime() - releaseAt;
+        final float outSec = outSamples / (float) modelRate;
+        final float remainSec = (expectedConvOut - convOutSamples) / (float) modelRate;
+        String rtfx = computeMs > 0 && outSec > 0
+                ? String.format("実効 rtfx=%.2f (出力/計算)", outSec / (computeMs / 1000f)) : "";
+        if (keepContext) {
+            appendLog("応答確定 (" + reason + "・早期再生): 計算待ち " + computeMs / 1000f + "s、出力 " + outSec + "s、" + rtfx
+                    + "、残り " + remainSec + "s 分は計算を続けたまま先に再生 (文脈保持)");
+            tailUntilOut = expectedConvOut;   // この位置までの取り残しは次ターンに混ぜない
+            st = St.PLAYING;
+            playTurnBuffer(outSec);
+            return;
+        }
+        appendLog("応答確定 (" + reason + "・早期打ち切り): 計算待ち " + computeMs / 1000f + "s、出力 " + outSec + "s、" + rtfx
+                + "、残り " + remainSec + "s 分の計算を cancel して新会話へ (文脈リセット)");
+        st = St.PLAYING;   // watcher 停止、以降の旧会話 chunk は id フィルタで破棄
+        try { wk.cancel(convId); } catch (Exception e) { appendLog("cancel 失敗: " + e); }
+        convNum++;
+        convId = "c" + convNum;
+        convSeq = 0;
+        convInSamples = 0;
+        convOutSamples = 0;
+        convOutStart = 0;
+        expectedConvOut = 0;
+        discardedOld = 0;
+        tailUntilOut = 0;
+        turnSpeechOut = 0;
+        turnSpeechSamples = 0;
+        activeId = convId;
+        try {
+            wk.dialogue(convId, REC_RATE);
+        } catch (Exception e) {
+            appendLog("dialogue 送信失敗: " + e);
+            st = St.ENDED;
+            setStatus("早期確定後の会話開始に失敗しました");
+            return;
+        }
+        appendLog("会話 " + convId + " を開始 (早期確定により文脈リセット)");
+        playTurnBuffer(outSec);
+    }
+
+    /** turnPcm を一括再生し、終わったら READY に戻す (finishTurn / earlyFinishTurn 共用) */
+    void playTurnBuffer(final float outSec) {
         Thread t = new Thread(new Runnable() { @Override public void run() {
             byte[] all;
             synchronized (turnPcm) {
@@ -564,14 +684,13 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
                 txt = turnText.toString().trim();
                 turnText.setLength(0);
             }
-            final float outSecF = outSec;
             runOnUiThread(new Runnable() { @Override public void run() {
                 if (!txt.isEmpty()) appendTranscript("Haru: " + txt);
-                else appendTranscript("Haru: (音声 " + outSecF + "秒)");
+                else appendTranscript("Haru: (音声 " + outSec + "秒)");
                 st = St.READY;
                 setStatus("あなたの番。「押して話す」で続けてください");
             }});
-            appendLog("再生終了 (" + outSecF + "s)");
+            appendLog("再生終了 (" + outSec + "s)");
         }}, "conv-play");
         t.setDaemon(true);
         t.start();
@@ -646,6 +765,9 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         convOutStart = 0;
         turnNo = 0;
         discardedOld = 0;
+        tailUntilOut = 0;
+        turnSpeechOut = 0;
+        turnSpeechSamples = 0;
         synchronized (turnPcm) { turnPcm.clear(); }
         synchronized (turnText) { turnText.setLength(0); }
         activeId = convId;
