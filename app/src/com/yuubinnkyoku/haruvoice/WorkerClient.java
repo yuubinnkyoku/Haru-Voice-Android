@@ -128,10 +128,16 @@ public class WorkerClient {
     }
 
     public void dialogue(String id, int mySampleRate) throws IOException, JSONException {
+        dialogue(id, mySampleRate, 0);
+    }
+
+    /** threads > 0 のときだけ "threads" を載せる (0 は worker の既定に任せる) */
+    public void dialogue(String id, int mySampleRate, int threads) throws IOException, JSONException {
         JSONObject o = new JSONObject();
         o.put("type", "dialogue");
         o.put("id", id);
         o.put("sample_rate", mySampleRate);
+        if (threads > 0) o.put("threads", threads);
         send(o);
     }
 

@@ -25,22 +25,24 @@ import java.io.File;
 import java.util.ArrayList;
 
 /**
- * 会話モード (0.4.0)。
+ * 会話モード (0.5.0)。
  *
- * 0.4.0 での変更 (早期確定):
- *  - 出力を監視し「十分な発話の後、一定以上の無音」が来たら応答の終わりと判断して
- *    ターンを確定する (待ち時間の主因は沈黙窓の残り計算なので、そこを切る)
- *  - 高速モード (既定): 残りの沈黙計算を cancel で打ち切り、新会話で即応答を再生。
- *    cancel は会話を終えるため文脈は毎ターンリセットされる
- *  - 「文脈を保持」チェックボックス: cancel せず早期再生のみ。残りの沈黙計算は
- *    バックグラウンドで続き、会話 (文脈) は従来どおり維持される。
- *    取り残し出力は tailUntilOut まで破棄して次ターンに混ぜない
+ * 0.5.0 での変更 (段階的沈黙窓):
+ *  - 離した直後は沈黙を 3 秒だけ送り、出力が窓の端に追いついたら 0.5 秒ずつ足して
+ *    窓を応答に追従させる。喋らないターンは 4 秒で頭打ちにするので、
+ *    「Haru が何も言わないターンに 6 秒分計算する」無駄が消える
+ *  - 出力が全て無音だったターンは再生をスキップして「応答なし」と出す
+ *  - threads を dialogue ごとに指定できる (空欄=worker の既定)
+ *  - 応答確定ログにバッテリー温度を付ける (rtfx の揺れが熱由来かを見る)
+ *
+ * 0.4.0 からの経緯:
+ *  - 出力を監視し「十分な発話の後、一定以上の無音」で応答終端を検出して早期確定。
+ *    高速モードは cancel で打ち切って新会話、文脈保持モードは早期再生のみ
  *
  * 0.3.2 からの経緯:
  *  - ready 後に捨て会話 (id=w0) で沈黙 3 秒を計算させてキャッシュを暖機
- *  - 応答待ち中に「押して話す」で割り込み (バージイン): cancel で新会話へ (文脈リセット)
+ *  - 応答待ち中に「押して話す」で割り込み (バージイン): cancel で新会話へ
  *  - 進捗表示「N/M フレーム・残り約 Xs」
- *  - 沈黙秒の既定値 6、再生開始後の取り残し chunk 破棄
  */
 public class ConversationActivity extends Activity implements WorkerClient.Listener {
 
@@ -56,7 +58,12 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
     static final long EARLY_CUT_SILENCE_MS = 1000;   // 発話の後、これ以上の無音が続いたら応答終端とみなす
     static final long EARLY_CUT_MIN_SPEECH_MS = 600;  // 早期確定に必要な最小の発話長
     static final int EARLY_CUT_RMS = 300;           // 発話判定の RMS 閾値 (int16)
-    static final long EARLY_CUT_MIN_REMAIN_MS = 1000; // 打ち切る意味がある最低残り計算長
+    static final long EARLY_CUT_MIN_REMAIN_MS = 500; // 打ち切る意味がある最低残り計算長
+    // 0.5.0 段階的沈黙窓
+    static final int SILENCE_FIRST_SEC = 3;         // 離した直後に送る沈黙 (UI 値との min)
+    static final long EXTEND_MARGIN_OUT_MS = 600;   // 残り出力がこれ未満になったら窓を伸ばす
+    static final int SILENCE_LISTEN_CAP_SEC = 4;    // まだ一度も喋っていないときの上限
+    static final double RECENT_SPEECH_SEC = 1.5;    // 最終発話からこの範囲なら「まだ喋っている」
 
     File workDir;
     String nativeLibDir, modelPath, myName, persona, voiceRefPath;
@@ -104,6 +111,10 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
     long turnSpeechSamples = 0;    // 今ターンの発話サンプル累計
     long tailUntilOut = 0;         // この位置までの出力は前ターンの沈黙計算の残り (再生に使わない)
 
+    // 0.5.0 段階的沈黙窓と threads
+    EditText threadsEdit;
+    int silenceSentPieces = 0;     // 今ターンで送った沈黙の 0.5 秒片の数
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         modelPath = getIntent().getStringExtra("model");
@@ -115,7 +126,7 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         if (workDir == null) workDir = getFilesDir();
         buildUi();
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        appendLog("会話モード (0.4.0) 開始");
+        appendLog("会話モード (0.5.0) 開始");
         appendLog("モデル: " + modelPath);
         startWorker();
     }
@@ -160,7 +171,7 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         TextView sl = new TextView(this);
-        sl.setText("応答待ちの沈黙秒 (短いほど待ちが短い): ");
+        sl.setText("応答待ちの最大沈黙秒 (2〜12): ");
         sl.setTextColor(Color.LTGRAY);
         row.addView(sl);
         silenceEdit = new EditText(this);
@@ -177,6 +188,22 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         keepCtxBox.setTextColor(Color.LTGRAY);
         keepCtxBox.setTextSize(12);
         root.addView(keepCtxBox);
+
+        LinearLayout trow = new LinearLayout(this);
+        trow.setOrientation(LinearLayout.HORIZONTAL);
+        TextView tl = new TextView(this);
+        tl.setText("threads (空欄=既定): ");
+        tl.setTextColor(Color.LTGRAY);
+        trow.addView(tl);
+        threadsEdit = new EditText(this);
+        threadsEdit.setText("");
+        threadsEdit.setHint("既定");
+        threadsEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        threadsEdit.setTextColor(Color.WHITE);
+        threadsEdit.setBackgroundColor(Color.rgb(0x1E, 0x22, 0x28));
+        threadsEdit.setPadding(12, 8, 12, 8);
+        trow.addView(threadsEdit);
+        root.addView(trow);
 
         btnReset = new Button(this); btnReset.setText("会話を最初から"); btnReset.setAllCaps(false);
         btnReset.setOnClickListener(new View.OnClickListener() {
@@ -309,7 +336,7 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         final long t0 = SystemClock.elapsedRealtime();
         Thread t = new Thread(new Runnable() { @Override public void run() {
             try {
-                wk.dialogue("w0", REC_RATE);
+                wk.dialogue("w0", REC_RATE, workerThreads());
                 int wSeq = 0;
                 byte[] zeros = new byte[SILENCE_PIECE_SAMPLES * 2];
                 for (int i = 0; i < WARM_SECONDS * 2; i++) wk.chunk("w0", wSeq++, zeros);
@@ -341,7 +368,7 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
             activeId = convId;
             warming = false;
             try {
-                wk.dialogue(convId, REC_RATE);
+                wk.dialogue(convId, REC_RATE, workerThreads());
             } catch (Exception e) {
                 appendLog("dialogue 送信失敗: " + e);
                 st = St.ENDED;
@@ -495,7 +522,7 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         synchronized (turnText) { turnText.setLength(0); }
         activeId = convId;
         try {
-            wk.dialogue(convId, REC_RATE);
+            wk.dialogue(convId, REC_RATE, workerThreads());
         } catch (Exception e) {
             appendLog("dialogue 送信失敗: " + e);
             st = St.ENDED;
@@ -558,17 +585,20 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         rec = null;
         if (wk == null || wk.isClosed()) { st = St.READY; setStatus("worker がいないため中断しました"); return; }
 
-        // 沈黙を一括送信 (worker に時間ガードはないので即送りで良い)
+        // 沈黙はまず少しだけ送る。応答に合わせて watcher が 0.5 秒ずつ足す (0.5.0)
         silenceUsedSec = 6;
         try {
             silenceUsedSec = Math.max(2, Math.min(12,
                     Integer.parseInt(silenceEdit.getText().toString().trim())));
         } catch (Exception e) { /* 規定値 6 のまま */ }
+        final int firstSec = (int) Math.min(silenceUsedSec, SILENCE_FIRST_SEC);
+        silenceSentPieces = 0;
         try {
             byte[] zeros = new byte[SILENCE_PIECE_SAMPLES * 2];
-            for (int i = 0; i < silenceUsedSec * 2; i++) {
+            for (int i = 0; i < firstSec * 2; i++) {
                 convInSamples += SILENCE_PIECE_SAMPLES;
                 wk.chunk(convId, convSeq++, zeros);
+                silenceSentPieces++;
             }
         } catch (Exception e) {
             appendLog("沈黙 chunk 送信失敗: " + e);
@@ -579,9 +609,10 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         lastChunkAt = SystemClock.elapsedRealtime();
         turnDeadline = lastChunkAt + TURN_TIMEOUT_MS;
         float askSec = (releaseAt - pressAt) / 1000f;
-        float inSec = askSec + silenceUsedSec;
-        appendLog("質問 " + askSec + "s + 沈黙 " + silenceUsedSec + "s を送信 (想定応答 " + inSec
-                + "s分、温まっていれば待ち " + (int) (inSec * 1.5) + "s 前後。0.4.0 は応答が終われば早期確定します)");
+        appendLog("質問 " + askSec + "s + まず沈黙 " + firstSec + "s を送信 (応答に合わせて最大 "
+                + silenceUsedSec + "s まで伸ばします。温まっていれば待ち "
+                + (int) ((askSec + silenceUsedSec) * 1.5) + "s 前後。0.5.0 は段階的に伸ばし、"
+                + "応答が終われば早期確定します)");
         appendTranscript("あなた: (" + askSec + "秒の音声)");
         setStatus("応答を計算中…");
         setCounters("Haru が考えています… 応答 0/" + (int) ((expectedConvOut - convOutStart + 3199) / 3200) + " フレーム");
@@ -591,15 +622,77 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
     void startWatcher() {
         watchThread = new Thread(new Runnable() { @Override public void run() {
             while (st == St.THINKING) {
-                SystemClock.sleep(500);
+                SystemClock.sleep(250);
                 long now = SystemClock.elapsedRealtime();
                 if (wk == null || wk.isClosed()) { appendLog("計算中に worker が終了しました"); st = St.ENDED; setStatus("worker が終了しました"); return; }
                 if (now - lastChunkAt > STALL_MS) { finishTurn("停滞 3 秒で確定"); return; }
                 if (now > turnDeadline) { finishTurn("タイムアウト"); return; }
+                extendSilenceIfNeeded();
             }
         }}, "conv-watch");
         watchThread.setDaemon(true);
         watchThread.start();
+    }
+
+    /**
+     * 0.5.0 段階的沈黙窓: 出力が窓の端に追いついたら、まだ応答が続きそうなときだけ
+     * 沈黙を 0.5 秒ずつ足して窓を伸ばす。
+     *  - まだ一度も喋っていない: 話し出しの遅れに備えて上限 4 秒まで
+     *  - 喋っている最中 (最終発話から 1.5 秒以内): UI の最大沈黙秒まで
+     *  - 発話の後に無音が続いている: 応答の終わりなので伸ばさない
+     */
+    void extendSilenceIfNeeded() {
+        if (st != St.THINKING || expectedConvOut <= 0) return;
+        final long remainOut = expectedConvOut - convOutSamples;
+        if (remainOut >= modelRate * EXTEND_MARGIN_OUT_MS / 1000) return;   // まだ余裕がある
+        final long capSec;
+        if (turnSpeechSamples == 0) {
+            capSec = SILENCE_LISTEN_CAP_SEC;
+        } else if (convOutSamples - turnSpeechOut <= (long) (modelRate * RECENT_SPEECH_SEC)) {
+            capSec = silenceUsedSec;
+        } else {
+            return;   // 発話の後の無音 = 応答の終わり
+        }
+        if (silenceSentPieces >= capSec * 2) return;   // 上限に達した
+        try {
+            byte[] zeros = new byte[SILENCE_PIECE_SAMPLES * 2];
+            wk.chunk(convId, convSeq++, zeros);
+            silenceSentPieces++;
+            convInSamples += SILENCE_PIECE_SAMPLES;
+        } catch (Exception e) {
+            appendLog("沈黙窓の拡張に失敗: " + e);
+            return;
+        }
+        expectedConvOut = Math.round(convInSamples * (float) modelRate / REC_RATE) + 3200;
+        appendLog("沈黙窓 +0.5s (送信済み沈黙 " + (silenceSentPieces / 2.0f) + "s / 上限 " + capSec + "s)");
+    }
+
+    /** UI の threads。空欄か範囲外なら 0 (= worker の既定に任せる) */
+    int workerThreads() {
+        if (threadsEdit == null) return 0;
+        try {
+            String s = threadsEdit.getText().toString().trim();
+            if (s.isEmpty()) return 0;
+            int n = Integer.parseInt(s);
+            return (n >= 1 && n <= 16) ? n : 0;
+        } catch (Exception e) { return 0; }
+    }
+
+    /** バッテリー温度 (℃)。取れなければ NaN */
+    double batteryTempC() {
+        try {
+            android.content.Intent i = registerReceiver(null,
+                    new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            if (i == null) return Double.NaN;
+            int t = i.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+            return t == Integer.MIN_VALUE ? Double.NaN : t / 10.0;
+        } catch (Exception e) { return Double.NaN; }
+    }
+
+    /** 温度の表示用文字列 */
+    String batteryTempText() {
+        double t = batteryTempC();
+        return Double.isNaN(t) ? "不明" : String.format("%.1f", t);
     }
 
     synchronized void finishTurn(String reason) {
@@ -610,8 +703,8 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         final float outSec = outSamples / (float) modelRate;
         String rtfx = computeMs > 0 && outSec > 0
                 ? String.format("実効 rtfx=%.2f (出力/計算)", outSec / (computeMs / 1000f)) : "";
-        appendLog("応答確定 (" + reason + "): 計算待ち " + computeMs / 1000f + "s、出力 " + outSec + "s、" + rtfx);
-        playTurnBuffer(outSec);
+        appendLog("応答確定 (" + reason + "): 計算待ち " + computeMs / 1000f + "s、出力 " + outSec + "s、" + rtfx + "、バッテリー " + batteryTempText() + "℃");
+        playTurnBuffer(outSec, turnSpeechSamples > 0);
     }
 
     /**
@@ -632,14 +725,18 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
                 ? String.format("実効 rtfx=%.2f (出力/計算)", outSec / (computeMs / 1000f)) : "";
         if (keepContext) {
             appendLog("応答確定 (" + reason + "・早期再生): 計算待ち " + computeMs / 1000f + "s、出力 " + outSec + "s、" + rtfx
+                    + "、バッテリー " + batteryTempText() + "℃"
                     + "、残り " + remainSec + "s 分は計算を続けたまま先に再生 (文脈保持)");
             tailUntilOut = expectedConvOut;   // この位置までの取り残しは次ターンに混ぜない
             st = St.PLAYING;
-            playTurnBuffer(outSec);
+            playTurnBuffer(outSec, turnSpeechSamples > 0);
             return;
         }
         appendLog("応答確定 (" + reason + "・早期打ち切り): 計算待ち " + computeMs / 1000f + "s、出力 " + outSec + "s、" + rtfx
+                + "、バッテリー " + batteryTempText() + "℃"
                 + "、残り " + remainSec + "s 分の計算を cancel して新会話へ (文脈リセット)");
+        // 発話の有無は会話のリセットで消えるので、ここで控える (無音スキップの判定に使う)
+        final boolean hadSpeech = turnSpeechSamples > 0;
         st = St.PLAYING;   // watcher 停止、以降の旧会話 chunk は id フィルタで破棄
         try { wk.cancel(convId); } catch (Exception e) { appendLog("cancel 失敗: " + e); }
         convNum++;
@@ -655,7 +752,7 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         turnSpeechSamples = 0;
         activeId = convId;
         try {
-            wk.dialogue(convId, REC_RATE);
+            wk.dialogue(convId, REC_RATE, workerThreads());
         } catch (Exception e) {
             appendLog("dialogue 送信失敗: " + e);
             st = St.ENDED;
@@ -663,11 +760,24 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
             return;
         }
         appendLog("会話 " + convId + " を開始 (早期確定により文脈リセット)");
-        playTurnBuffer(outSec);
+        playTurnBuffer(outSec, hadSpeech);
     }
 
-    /** turnPcm を一括再生し、終わったら READY に戻す (finishTurn / earlyFinishTurn 共用) */
-    void playTurnBuffer(final float outSec) {
+    /** turnPcm を一括再生し、終わったら READY に戻す (finishTurn / earlyFinishTurn 共用)。hadSpeech=false なら無音なので飛ばす */
+    void playTurnBuffer(final float outSec, final boolean hadSpeech) {
+        if (!hadSpeech) {
+            // 出力がすべて無音 = Haru は何も言っていない。無音を聴かせずに飛ばす (0.5.0)
+            synchronized (turnPcm) { turnPcm.clear(); }
+            synchronized (turnText) { turnText.setLength(0); }
+            appendLog("応答なし (出力 " + outSec + "s がすべて無音のため再生をスキップ、バッテリー "
+                    + batteryTempText() + "℃)");
+            runOnUiThread(new Runnable() { @Override public void run() {
+                appendTranscript("Haru: (応答なし)");
+                st = St.READY;
+                setStatus("あなたの番。「押して話す」で続けてください");
+            }});
+            return;
+        }
         Thread t = new Thread(new Runnable() { @Override public void run() {
             byte[] all;
             synchronized (turnPcm) {
@@ -771,7 +881,7 @@ public class ConversationActivity extends Activity implements WorkerClient.Liste
         synchronized (turnPcm) { turnPcm.clear(); }
         synchronized (turnText) { turnText.setLength(0); }
         activeId = convId;
-        try { wk.dialogue(convId, REC_RATE); }
+        try { wk.dialogue(convId, REC_RATE, workerThreads()); }
         catch (Exception e) { appendLog("dialogue 送信失敗: " + e); st = St.ENDED; return; }
         st = St.READY;
         appendLog("会話 " + convId + " を開始 (前の会話は破棄)");
